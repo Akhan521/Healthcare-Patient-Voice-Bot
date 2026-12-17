@@ -57,7 +57,7 @@ def print_saved_files():
 
 def run_server():
     """Run uvicorn in a background thread."""
-    uvicorn.run(app, host="0.0.0.0", port=SERVER_PORT, log_level="warning")
+    uvicorn.run(app, host="127.0.0.1", port=SERVER_PORT, log_level="warning")  # ngrok forwards to localhost
 
 
 def main():

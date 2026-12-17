@@ -54,14 +54,15 @@ You (CLI) --> run.py --> server.py --> Twilio --> Phone Call
 ```xml
 <Response><Connect><Stream url="wss://xxxx.ngrok-free.app/ws">
   <Parameter name="scenario_id" value="01_scheduling"/>
+  <Parameter name="token" value="(random one-time code)"/>
 </Stream></Connect></Response>
 ```
 
-This tells Twilio: "Dial the number, and when it connects, stream the live audio to my WebSocket endpoint." The `<Parameter>` tag passes the scenario ID through so the bot knows which patient persona to use.
+This tells Twilio: "Dial the number, and when it connects, stream the live audio to my WebSocket endpoint." The `<Parameter>` tags pass the scenario ID through so the bot knows which patient persona to use, plus a random one-time code for this call.
 
 **Why `record=True`?** Twilio keeps a server-side backup recording. If our local recording fails, we have a fallback.
 
-**`/ws` WebSocket endpoint** — When Twilio connects the audio stream, this endpoint receives it. It uses Pipecat's `parse_telephony_websocket()` to extract the stream/call IDs, then hands everything to `run_bot()`.
+**`/ws` WebSocket endpoint** — When Twilio connects the audio stream, this endpoint receives it. It uses Pipecat's `parse_telephony_websocket()` to extract the stream/call IDs. Because ngrok makes this endpoint public, it only starts the bot for a Twilio stream that carries an unused one-time code from `make_call()` and the matching call SID; anything else is closed without starting the bot. The server also only listens on `127.0.0.1`, since ngrok forwards to localhost. Then it hands everything to `run_bot()`.
 
 **Why Twilio?** It's the most mature telephony API. We use a paid account (not trial) because trial accounts can't call unverified numbers and play an announcement before the call starts, which would break automated conversation.
 

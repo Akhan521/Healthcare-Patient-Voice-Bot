@@ -1,4 +1,5 @@
 import os
+import secrets
 import threading
 
 from dotenv import load_dotenv
@@ -33,6 +34,13 @@ call_count = 0
 # teardown is complete). The CLI waits on this so the menu doesn't reappear until
 # every bot log line has flushed.
 call_finished_event = threading.Event()
+# One-time token for each call we place, mapped to that call's Twilio SID.
+# The /ws handler only starts the bot for a connection that presents one of these
+# tokens with the matching call SID, so nobody else who finds the ngrok URL can
+# start a call session. The SID is None for the moment between sending the call
+# to Twilio and getting its SID back.
+pending_calls: dict[str, str | None] = {}
+pending_calls_lock = threading.Lock()
 
 app = FastAPI()
 
@@ -78,35 +86,72 @@ def make_call(scenario_id: str) -> str:
     if not scenario:
         raise ValueError(f"Unknown scenario: {scenario_id}")
 
+    token = secrets.token_urlsafe(32)  # URL-safe characters only, so no XML escaping needed
+    with pending_calls_lock:
+        pending_calls[token] = None
+
     twiml = (
         f'<Response><Connect><Stream url="wss://{ngrok_url}/ws">'
         f'<Parameter name="scenario_id" value="{scenario.id}"/>'
+        f'<Parameter name="token" value="{token}"/>'
         f'</Stream></Connect></Response>'
     )
 
-    call = twilio_client.calls.create(
-        to=TARGET_NUMBER,
-        from_=os.getenv("TWILIO_PHONE_NUMBER"),
-        twiml=twiml,
-        record=True,
-        time_limit=MAX_CALL_DURATION_SECONDS,
-    )
+    try:
+        call = twilio_client.calls.create(
+            to=TARGET_NUMBER,
+            from_=os.getenv("TWILIO_PHONE_NUMBER"),
+            twiml=twiml,
+            record=True,
+            time_limit=MAX_CALL_DURATION_SECONDS,
+        )
+    except Exception:
+        with pending_calls_lock:
+            pending_calls.pop(token, None)
+        raise
+
+    with pending_calls_lock:
+        if token in pending_calls:  # still unused
+            pending_calls[token] = call.sid
 
     call_count += 1
     logger.info(f"Call initiated: SID={call.sid}, scenario={scenario_id} ({call_count}/{MAX_CALLS_PER_SESSION})")
     return call.sid
 
 
+def claim_call(token: str | None, call_sid: str | None) -> bool:
+    """Accept a stream only if it carries an unused token from make_call() and,
+    once Twilio has given us the SID, the matching call SID. Each token works once."""
+    if not token or not call_sid:
+        return False
+    with pending_calls_lock:
+        for known_token, expected_sid in pending_calls.items():
+            if secrets.compare_digest(known_token, token):
+                if expected_sid is not None and not secrets.compare_digest(expected_sid, call_sid):
+                    return False
+                del pending_calls[known_token]
+                return True
+    return False
+
+
 @app.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket):
     await websocket.accept()
+    authorized = False
 
     try:
         transport_type, call_data = await parse_telephony_websocket(websocket)
         logger.info(f"WebSocket connected: transport={transport_type}")
 
+        body = call_data.get("body") or {}
+        if transport_type != "twilio" or not claim_call(body.get("token"), call_data.get("call_id")):
+            logger.warning("Rejected a WebSocket connection that isn't one of our calls")
+            await websocket.close(code=1008)
+            return
+        authorized = True
+
         # Extract scenario from TwiML <Parameter>
-        scenario_id = call_data.get("body", {}).get("scenario_id", "01_scheduling")
+        scenario_id = body.get("scenario_id")
         scenario = get_scenario(scenario_id)
         if not scenario:
             logger.error(f"Unknown scenario: {scenario_id}")
@@ -117,6 +162,8 @@ async def websocket_endpoint(websocket: WebSocket):
     except Exception:
         logger.exception("Error in WebSocket handler")
     finally:
-        # Signal the CLI that the bot is fully done — all save logic ran, all
-        # pipeline teardown finished. The menu can now safely reappear.
-        call_finished_event.set()
+        # Signal the CLI that the bot is fully done (all save logic ran, all
+        # pipeline teardown finished) so the menu can safely reappear. Rejected
+        # connections don't count: they never belonged to the call the CLI waits on.
+        if authorized:
+            call_finished_event.set()
